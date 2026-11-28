@@ -16,7 +16,10 @@ from __future__ import annotations
 import io
 from pathlib import Path
 
-from viva_superpowers.visualization import Visualization
+try:  # the framework ships in the [workspace] extra; the engine imports lean without it
+    from viva_superpowers.visualization import Visualization
+except ImportError:  # pragma: no cover
+    Visualization = object
 from vivarium_tyssue.visualizations.tissue_gif import (
     _load_frames, _subsample, _empty_html, _build_sheet, _embed_figure, CELL_TYPE_COLORS,
 )

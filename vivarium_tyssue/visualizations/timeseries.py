@@ -9,11 +9,17 @@ import). Defining the subclass here (a) makes ``local:TimeSeriesFromObservables`
 statically resolvable for the linter and (b) gives the workspace one obvious
 place that "owns" the chart. Behaviour is identical to the base class.
 """
-from viva_superpowers.visualizations.timeseries_from_observables import (
+try:  # framework in the [workspace] extra
+    from viva_superpowers.visualizations.timeseries_from_observables import (
     TimeSeriesFromObservables as _BaseTimeSeriesFromObservables,
 )
 
 
-class TimeSeriesFromObservables(_BaseTimeSeriesFromObservables):
+    _HAS_FRAMEWORK = True
+except ImportError:  # pragma: no cover
+    _HAS_FRAMEWORK = False
+
+if _HAS_FRAMEWORK:
+  class TimeSeriesFromObservables(_BaseTimeSeriesFromObservables):
     """Identical to the pbg-superpowers chart; subclassed only so the address
     ``local:TimeSeriesFromObservables`` resolves under this workspace package."""

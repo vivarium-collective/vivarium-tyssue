@@ -29,7 +29,10 @@ import json
 import sqlite3
 from pathlib import Path
 
-from viva_superpowers.visualization import Visualization
+try:  # the framework ships in the [workspace] extra; the engine imports lean without it
+    from viva_superpowers.visualization import Visualization
+except ImportError:  # pragma: no cover
+    Visualization = object
 
 # Crypt cell-type palette (inlined from vivarium_tyssue.draw.kwd_functions so this
 # module doesn't import the tyssue-dependent draw package at discovery time).
