@@ -31,8 +31,9 @@ from pathlib import Path
 
 try:  # the framework ships in the [workspace] extra; the engine imports lean without it
     from viva_superpowers.visualization import Visualization
-except ImportError:  # pragma: no cover
-    Visualization = object
+except ImportError:  # pragma: no cover — lean engine install (no [workspace] extra)
+    class Visualization:  # minimal stub so the viz Step classes still define/import
+        config_schema: dict = {}
 
 # Crypt cell-type palette (inlined from vivarium_tyssue.draw.kwd_functions so this
 # module doesn't import the tyssue-dependent draw package at discovery time).

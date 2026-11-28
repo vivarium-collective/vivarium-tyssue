@@ -11,15 +11,13 @@ place that "owns" the chart. Behaviour is identical to the base class.
 """
 try:  # framework in the [workspace] extra
     from viva_superpowers.visualizations.timeseries_from_observables import (
-    TimeSeriesFromObservables as _BaseTimeSeriesFromObservables,
-)
+        TimeSeriesFromObservables as _BaseTimeSeriesFromObservables,
+    )
+except ImportError:  # pragma: no cover — lean engine install (no [workspace] extra)
+    class _BaseTimeSeriesFromObservables:  # minimal stub so the subclass still defines
+        config_schema: dict = {}
 
 
-    _HAS_FRAMEWORK = True
-except ImportError:  # pragma: no cover
-    _HAS_FRAMEWORK = False
-
-if _HAS_FRAMEWORK:
-  class TimeSeriesFromObservables(_BaseTimeSeriesFromObservables):
+class TimeSeriesFromObservables(_BaseTimeSeriesFromObservables):
     """Identical to the pbg-superpowers chart; subclassed only so the address
     ``local:TimeSeriesFromObservables`` resolves under this workspace package."""
