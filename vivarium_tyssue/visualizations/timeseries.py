@@ -9,9 +9,13 @@ import). Defining the subclass here (a) makes ``local:TimeSeriesFromObservables`
 statically resolvable for the linter and (b) gives the workspace one obvious
 place that "owns" the chart. Behaviour is identical to the base class.
 """
-from viva_superpowers.visualizations.timeseries_from_observables import (
-    TimeSeriesFromObservables as _BaseTimeSeriesFromObservables,
-)
+try:  # framework in the [workspace] extra
+    from viva_superpowers.visualizations.timeseries_from_observables import (
+        TimeSeriesFromObservables as _BaseTimeSeriesFromObservables,
+    )
+except ImportError:  # pragma: no cover — lean engine install (no [workspace] extra)
+    class _BaseTimeSeriesFromObservables:  # minimal stub so the subclass still defines
+        config_schema: dict = {}
 
 
 class TimeSeriesFromObservables(_BaseTimeSeriesFromObservables):
