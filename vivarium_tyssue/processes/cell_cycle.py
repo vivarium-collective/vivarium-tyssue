@@ -27,14 +27,17 @@ Coupling, model -> mesh
         ``scale_perimeter``, their target perimeter as its square root) at
         ``growth_rate`` -- the ``grow_cells`` behavior;
       * a cell that has just entered ``division_phase`` is divided at once -- the
-        ``split_cells`` behavior; both halves restart from ``birth_area``.
+        ``split_cells`` behavior; both halves restart from ``birth_area``. With
+        ``division_exit_to`` set, a cell divides instead when it *leaves*
+        ``division_phase`` for one of those phases (e.g. M -> G1 or G0 at
+        mitotic exit, when cyclin B has been destroyed).
     Cells in the other phases keep their target shape. Cells seeded from the limit
     cycle (``initial_state="limit_cycle"``) also start at the target size they
     would have reached by their phase: a cell seeded late in G2 has already grown
     for most of its G1 + G2 time, so it does not enter M (and split) at birth size.
-    With the Gérard & Goldbeter
-    phases (G1, S, G2, M), cells grow in G1 and G2, hold in S and M, and divide on
-    entering M.
+    The default growth phases are G1 and G2 and the default division phase is M,
+    entered; ``Experiments/sbml_cell_cycle`` grows cells through G1, S and G2 and
+    divides them on leaving M.
 
 Per-cell state and inheritance
     The process owns the authoritative per-cell state, keyed by ``unique_id``.
@@ -108,6 +111,10 @@ class SBMLCellCycle(Process):
         # configured list, not replaced by it.
         "growth_phases": {"_type": "list[string]", "_default": []},
         "division_phase": {"_type": "string", "_default": "M"},
+        # Non-empty: divide on leaving division_phase for one of these phases rather
+        # than on entering it, e.g. ["G1", "G0"] for division at mitotic exit. A
+        # cell that drops back out of M to an earlier phase is not divided.
+        "division_exit_to": {"_type": "list[string]", "_default": []},
         "growth_rate": {"_type": "float", "_default": 0.1},   # per unit sim time
         "scale_perimeter": {"_type": "boolean", "_default": True},
         "birth_area": {"_type": "float", "_default": 1.0},    # target area of each half
@@ -160,11 +167,15 @@ class SBMLCellCycle(Process):
             config.get("phases") or [], config.get("default_phase", "G1"))
         division_phase = config.get("division_phase", "M")
         growth_phases = list(config.get("growth_phases") or ["G1", "G2"])
-        for name in [division_phase, *growth_phases]:
+        exit_to = list(config.get("division_exit_to") or [])
+        for name in [division_phase, *growth_phases, *exit_to]:
             if name not in self.phase_names:
                 raise ValueError(f"phase {name!r} is not one of {self.phase_names}")
         self.division_code = self.phase_names.index(division_phase)
         self.growth_codes = [self.phase_names.index(n) for n in growth_phases]
+        if division_phase in exit_to:
+            raise ValueError("division_exit_to must not contain division_phase")
+        self.exit_codes = [self.phase_names.index(n) for n in exit_to]
         self.growth_rate = float(config.get("growth_rate", 0.1))
         self.scale_perimeter = bool(config.get("scale_perimeter", True))
         self.birth_area = float(config.get("birth_area", 1.0))
@@ -251,6 +262,14 @@ class SBMLCellCycle(Process):
         return phase
 
     # ------------------------------------------------------------- per-cell setup
+    def _divides(self, previous, current):
+        """Cells whose phase change ``previous -> current`` is a division: entering
+        ``division_phase``, or with ``division_exit_to`` leaving it for one of those."""
+        previous, current = np.asarray(previous), np.asarray(current)
+        if self.exit_codes:
+            return (previous == self.division_code) & np.isin(current, self.exit_codes)
+        return (current == self.division_code) & (previous != self.division_code)
+
     def _draw_factors(self, n):
         out = {}
         for name, cv in self.noise.items():
@@ -272,14 +291,17 @@ class SBMLCellCycle(Process):
         y = self.model.integrate(self.model.initial_state().reshape(-1, 1), P_ref,
                                  self.config["burn_in"], self.max_step)[:, 0]
         t, states = self.model.trajectory(y, P_ref, self.config["sample_window"], self.max_step)
-        # Model time spent in growth phases since the last entry into the division
-        # phase, at every point of the trajectory (NaN before the first entry).
+        # Model time spent in growth phases since the last division, at every point
+        # of the trajectory (NaN before the first division).
         phase = self.classify(states.T)
         h = t[1] - t[0]
         grown = np.full(len(t), np.nan)
         g = np.nan
         for k in range(len(t)):
-            if phase[k] == self.division_code and (k == 0 or phase[k - 1] != self.division_code):
+            # (A trajectory that starts inside an entry-mode division phase counts
+            # as just divided, as before division_exit_to existed.)
+            if (self._divides(phase[k - 1], phase[k]) if k > 0
+                    else not self.exit_codes and phase[0] == self.division_code):
                 g = 0.0
             elif phase[k] in self.growth_codes and not np.isnan(g):
                 g += h
@@ -425,7 +447,7 @@ class SBMLCellCycle(Process):
         self.Y = self.model.integrate(self.Y, P, interval * self.time_scale, self.max_step)
 
         phase = self.classify(self.Y)
-        entered = (phase == self.division_code) & (self.phase != self.division_code)
+        entered = self._divides(self.phase, phase)
         if self.min_division_interval > 0:
             # Founding cells carry the start time as last_division; they never divided.
             recent = ((self.last_division > self._start_time)

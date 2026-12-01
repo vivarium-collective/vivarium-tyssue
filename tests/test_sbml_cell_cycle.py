@@ -232,6 +232,50 @@ def test_one_split_per_cycle_on_entering_m():
         assert record[k][0][0] == "M" and record[k - 1][0][0] != "M"
 
 
+# The demo's literature-calibrated rules: mitosis ends when cyclin B is destroyed,
+# and the cell divides then (M -> G1).
+EXIT_PHASES = [
+    "M: cyclin_B_Cdk1 < 0.69 & cyclin_B_Cdk1 > 0.1 & cyclin_A_Cdk2 < 0.5 & Cdc20_active > 1.4",
+    "G2: cyclin_A_Cdk2 < 1.47 & cyclin_B_Cdk1 > 0.69",
+    "S: cyclin_B_Cdk1 > 0.93",
+]
+
+
+def test_one_split_per_cycle_on_leaving_m():
+    proc = _process(phases=EXIT_PHASES, division_exit_to=["G1"],
+                    growth_phases=["G1", "S", "G2"])
+    record = []
+    splits = _run(proc, _faces(1), 600, record=record)
+    assert [uid for _, uid in splits] == [0, 0, 0]
+    for k, _ in splits:
+        assert record[k][0][0] == "G1" and record[k - 1][0][0] == "M"
+    # Interphase grows, M holds; the phase shares match 11/8/4/1 h of 24 h.
+    phases = np.array([r[0][0] for r in record])
+    grown = np.array([0 in r[1] for r in record])
+    assert set(phases[grown]) == {"G1", "S", "G2"} and not grown[phases == "M"].any()
+    share = {p: np.mean(phases == p) for p in ("G1", "S", "G2", "M")}
+    assert share == pytest.approx({"G1": 11 / 24, "S": 8 / 24, "G2": 4 / 24, "M": 1 / 24}, abs=0.02)
+
+
+def test_leaving_m_for_an_earlier_phase_is_not_a_division():
+    proc = _process(phases=EXIT_PHASES, division_exit_to=["G1"])
+    faces = _faces(2)
+    _run(proc, faces, 1, dt=1e-4)
+    proc.phase[:] = proc.phase_names.index("M")
+    g1 = dict(zip(SPECIES, [0.185, 1.0, 0.5, 0.2, 0.05, 1.0]))      # cyclin B destroyed
+    g2 = dict(zip(SPECIES, [0.185, 0.0, 0.0, 1.0, 1.5, 2.0]))       # cyclin B back up
+    proc.Y[:] = np.array([[g1[s], g2[s]] for s in SPECIES])
+    out = proc.update({"datasets": {"face_df": faces}, "global_time": 1.0}, 1e-4)
+    assert [proc.phase_names[c] for c in proc.phase] == ["G1", "G2"]
+    split = [b for b in out["behaviors"] if b["func"] == "split_cells"]
+    assert [b["cell_uids"] for b in split] == [[0]]
+
+
+def test_division_exit_to_must_not_name_the_division_phase():
+    with pytest.raises(ValueError, match="division_exit_to"):
+        _process(phases=EXIT_PHASES, division_exit_to=["G1", "M"])
+
+
 def test_cells_grow_in_g1_and_g2_only():
     proc = _process()
     record = []
