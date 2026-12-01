@@ -1,0 +1,37 @@
+# Engine CI for vivarium-tyssue (the lean vertex-model engine). Installs the
+# package + dev tooling and runs its tests. setup-python (not uv's standalone
+# python) so the compiled science stack (tyssue fork / vispy / tables) can dlopen
+# libpython. Sim-backed tests skip without the [sim] extra (see tests/conftest.py).
+name: test
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: false
+      - name: Init external submodules (best-effort, non-recursive)
+        run: git submodule update --init external/ 2>&1 || true
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install uv
+        run: pip install uv
+      - name: Set up venv and install the engine
+        run: |
+          uv venv .venv
+          source .venv/bin/activate
+          uv pip install -e ".[dev]"
+      - name: Engine imports lean (no investigation framework)
+        run: |
+          source .venv/bin/activate
+          python -c "import vivarium_tyssue; print('vivarium_tyssue imported without the [workspace] extra')"
+      - name: Tests
+        run: |
+          source .venv/bin/activate
+          pytest -q

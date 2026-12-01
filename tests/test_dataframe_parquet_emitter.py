@@ -8,6 +8,10 @@ now downcasts every frame's large-string fields to the small variant before
 buffering. Here we force the mismatch explicitly (via ArrowDtype, so it
 reproduces even on pandas 2) and assert the flush succeeds and round-trips.
 """
+import pytest
+
+pytest.importorskip("pyarrow")  # the parquet emitter stack ships with the [workspace] extra
+
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
