@@ -57,3 +57,10 @@ Experiments/t3_incorporation/
 Experiments/*/outputs/_*/
 *.bak
 *.orig
+
+# Experiments/ now lives in vivarium-tyssue-studies. A local checkout can still hold
+# generated run data there (History .hf5 archives, CSVs, figures, logs); keep it
+# ignored, as the per-experiment .gitignore files did before the split.
+Experiments/*/data/
+Experiments/*/outputs/
+Experiments/*/*.log
