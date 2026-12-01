@@ -234,10 +234,12 @@ the stdlib RNG, which nothing seeds.
     outputs/initial_condition.png       the starting sheet + its junction-orientation families
     outputs/tension_law.png             Lambda(theta) for each profile + the mesh coloured by it
     outputs/start_end.png               start vs end, all three runs, on the movies' axes
-    outputs/convergent_extension.png    L_par / L_perp, the CE index, and the T1 count
+    outputs/convergent_extension.png    L_par / L_perp and the CE index
+    outputs/t1_aspect_ratio.png         completed T1 count and mean cell aspect ratio
     outputs/cell_shape.png              cell vs. tissue shape, R, S_cell, length-weighted alignment
     outputs/tension_vs_angle.png        the law read back off the run
     outputs/metrics.csv                 every per-frame metric, one row per sampled frame
+    outputs/cell_aspect_ratio.csv       mean / median / IQR cell aspect ratio per sampled frame, all and interior cells
     outputs/directional_tension_bigraph.png
 
 Nothing under `data/` or `outputs/` is tracked by git — the experiment is fully
