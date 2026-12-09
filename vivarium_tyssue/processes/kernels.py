@@ -26,15 +26,15 @@ Adding coverage for a new effector is a small, local change — see
 """
 import numpy as np
 
+from vivarium_tyssue.processes.utils import constrain_walls
+
 C = lambda a: np.ascontiguousarray(a, dtype=np.float64)  # noqa: E731
 
 # Geometry families the rust geometry kernels reproduce exactly. Sheet/bulk are
 # wired through EulerSolver.set_pos; planar (2D) is served by
 # ``compute_geometry_planar`` (utils) and proven in the equivalence harness.
 SHEET_GEOMS = frozenset({"SheetGeometry", "VesselGeometry"})
-BULK_GEOMS = frozenset(
-    {"BulkGeometry", "RNRGeometry", "MonolayerGeometry", "ClosedMonolayerGeometry"}
-)
+BULK_GEOMS = frozenset({"RNRGeometry", "MonolayerGeometry"})  # see utils
 PLANAR_GEOMS = frozenset({"PlanarGeometry"})
 
 # Factories whose boundary mask we reproduce (``_apply_boundary_mask``).
@@ -245,6 +245,8 @@ def rust_model_gradient(eptm, effectors, factory_name, topo=None, geom=None):
         grad += vert_sum
 
     _apply_boundary_mask(eptm, grad, factory_name)
+    # walls: wall vertices only slide along their wall (tyssue constrain_gradient)
+    constrain_walls(eptm, grad)
     norm_factor = float(eptm.specs["settings"].get("nrj_norm_factor", 1.0))
     if norm_factor != 1.0:
         grad /= norm_factor

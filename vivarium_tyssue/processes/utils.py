@@ -52,10 +52,11 @@ def has_vessel_effector(effectors):
 # steps we replay in python). The Rust *sheet* kernel serves these.
 _GEOM_SUPPORTED = {"SheetGeometry", "VesselGeometry"}
 # 3D volumetric geometries (cells with volume) served by the Rust *bulk* kernel —
-# they redefine the core with weighted centroids + per-cell areas/volumes.
-_BULK_GEOM_SUPPORTED = {
-    "BulkGeometry", "RNRGeometry", "MonolayerGeometry", "ClosedMonolayerGeometry",
-}
+# they redefine the core with length-weighted face centroids (RNRGeometry's) +
+# per-cell areas/volumes. Not BulkGeometry, whose face centroid is the plain
+# vertex mean, nor ClosedMonolayerGeometry, whose update_all also refreshes
+# settings["lumen_vol"]: the kernel reproduces neither, so they stay in Python.
+_BULK_GEOM_SUPPORTED = {"RNRGeometry", "MonolayerGeometry"}
 
 
 def is_bulk_geometry(geom_name):
@@ -72,15 +73,130 @@ def geometry_supported(geom_name, dim):
     )
 
 
+# ---------------------------------------------------------------------------
+# Periodic boundaries and walls (tyssue ``settings["boundaries"]`` /
+# ``settings["walls"]``, see ``tyssue.geometry.periodic``). The geometry kernels
+# only read ``pos[srce[e]]`` and ``pos[trgt[e]]``, so a periodic mesh is served
+# by handing them the per-edge positions unwrapped for each cell (face for a
+# sheet) by the ``periodic_edge_images`` kernel, with identity edge indices.
+# ---------------------------------------------------------------------------
+def has_box(eptm):
+    """True if the epithelium has periodic boundaries or walls."""
+    settings = eptm.settings
+    return bool(settings.get("boundaries")) or bool(settings.get("walls"))
+
+
+def box_arrays(eptm):
+    """``(low, period)`` float64 arrays over ``eptm.coords`` for the periodic
+    axes (``period == 0`` on the others), or ``None`` without periodic axes."""
+    boundaries = eptm.settings.get("boundaries")
+    if not boundaries:
+        return None
+    coords = list(eptm.coords)
+    low = np.zeros(len(coords))
+    period = np.zeros(len(coords))
+    for u, (lo, hi) in boundaries.items():
+        k = coords.index(u)
+        low[k], period[k] = lo, hi - lo
+    return low, period
+
+
+def apply_box(eptm, pos):
+    """Wraps ``pos`` (``(Nv, dim)``, ``vert_df`` order) in the periodic box and
+    puts the wall vertices on their wall — what tyssue's ``update_all`` does to
+    ``vert_df``. In place when ``pos`` is a writable float64 C array (so the
+    native sub-step loop keeps its positions in the box), else on a copy.
+    Returns the array."""
+    pos = np.ascontiguousarray(pos, dtype=np.float64)
+    if not pos.flags.writeable:
+        pos = pos.copy()
+    coords = list(eptm.coords)
+    for u, (lo, hi) in (eptm.settings.get("boundaries") or {}).items():
+        k = coords.index(u)
+        pos[:, k] = lo + np.mod(pos[:, k] - lo, hi - lo)
+    vd = eptm.vert_df
+    for u, (lo, hi) in (eptm.settings.get("walls") or {}).items():
+        col = f"wall_{u}"
+        if col not in vd.columns:
+            continue
+        flag = vd[col].to_numpy()
+        k = coords.index(u)
+        pos[flag < 0, k] = lo
+        pos[flag > 0, k] = hi
+    return pos
+
+
+def constrain_walls(eptm, grad):
+    """Sets to zero, in place, the wall-normal gradient of the wall vertices —
+    tyssue's ``constrain_gradient`` on an ``(Nv, dim)`` array in ``vert_df``
+    order. Does nothing without walls. Returns ``grad``."""
+    walls = eptm.settings.get("walls")
+    if not walls:
+        return grad
+    vd = eptm.vert_df
+    coords = list(eptm.coords)
+    for u in walls:
+        col = f"wall_{u}"
+        if col in vd.columns:
+            grad[vd[col].to_numpy() != 0, coords.index(u)] = 0.0
+    return grad
+
+
+def _kernel_inputs(eptm, pos, srce, trgt, group, n_group):
+    """``(pos, srce, trgt)`` for the geometry kernels: unchanged without periodic
+    axes, else the ``(2*Ne, dim)`` unwrapped edge images with identity indices."""
+    box = box_arrays(eptm)
+    if box is None:
+        return pos, srce, trgt
+    import tyssue_kernels as tk
+
+    group = np.ascontiguousarray(group, dtype=np.uint32)
+    images = tk.periodic_edge_images(pos, srce, trgt, group, n_group, *box)
+    ne = len(srce)
+    index = np.arange(2 * ne, dtype=np.uint32)
+    return images, index[:ne], index[ne:]
+
+
+def _boundary_flags(eptm, pos, srce, trgt, dcoords, elements):
+    """The ``at_<u>_boundary`` flags tyssue's periodic update writes: edges whose
+    vector crosses the box along ``u``, and the faces / cells holding one.
+    ``elements`` maps ``"face"``/``"cell"`` to ``(positional index, count)``."""
+    flags = {}
+    coords = list(eptm.coords)
+    for u in eptm.settings.get("boundaries") or {}:
+        k = coords.index(u)
+        raw = pos[trgt, k] - pos[srce, k]
+        crossing = np.abs(dcoords[:, k] - raw) > 0
+        flags[("edge", u)] = crossing
+        for name, (index, count) in elements.items():
+            flags[(name, u)] = np.bincount(index, weights=crossing, minlength=count) > 0
+    return flags
+
+
+def _write_boundary_flags(eptm, geom, which):
+    for (name, u), flag in (geom.get("at_boundary") or {}).items():
+        if name in which and len(eptm.datasets[name]) == len(flag):
+            eptm.datasets[name][f"at_{u}_boundary"] = flag
+
+
+def _write_boxed_pos(eptm, geom):
+    """Writes back the wrapped / snapped positions ``compute_geometry*`` used."""
+    pos = geom.pop("pos", None)
+    if pos is not None:
+        eptm.vert_df[list(eptm.coords)] = pos
+
+
 def rust_bulk_geometry_update(eptm, srce, trgt, face, cell, pos=None):
     """In-place Rust replacement for ``MonolayerGeometry/BulkGeometry.update_all``:
     ``compute_geometry_bulk`` then ``materialize_geometry_bulk`` (edge/face/cell
     frames). Bit-identical (~1e-13). ``cell`` is the positional cell index of each
-    edge. Returns the ``geom`` dict."""
+    edge. Returns the ``geom`` dict. Periodic / walled meshes are wrapped and
+    snapped in ``vert_df`` too, as by tyssue."""
     coords = eptm.coords
     if pos is None:
         pos = eptm.vert_df[coords].values
     geom = compute_geometry_bulk(eptm, srce, trgt, face, cell, pos)
+    _write_boxed_pos(eptm, geom)
     materialize_geometry_bulk(eptm, geom, which=("edge", "face", "cell"))
     return geom
 
@@ -124,16 +240,24 @@ def compute_geometry(eptm, srce, trgt, face, pos, old_len=None):
     ``pos`` is the full ``(Nv, dim)`` vertex-position array in index order;
     ``srce``/``trgt``/``face`` are positional index arrays for the topology. The
     returned dict is also exactly what ``rust_sheet_gradient(geom=...)`` consumes.
+
+    A periodic or walled mesh (tyssue ``settings["boundaries"]`` / ``["walls"]``)
+    has ``pos`` wrapped in the box and its wall vertices snapped first, in place
+    when ``pos`` is a writable float64 C array, and its edges unwrapped for each
+    face, as tyssue's ``update_all`` does. The wrapped positions are then in
+    ``geom["pos"]``, and the ``at_<u>_boundary`` flags in ``geom["at_boundary"]``.
     """
     import tyssue_kernels as tk
 
-    pos = np.ascontiguousarray(pos, dtype=np.float64)
-    g = tk.update_geometry(pos, srce, trgt, face, eptm.Nf)
+    boxed = has_box(eptm)
+    pos = apply_box(eptm, pos) if boxed else np.ascontiguousarray(pos, dtype=np.float64)
+    kpos, ksrce, ktrgt = _kernel_inputs(eptm, pos, srce, trgt, face, eptm.Nf)
+    g = tk.update_geometry(kpos, ksrce, ktrgt, face, eptm.Nf)
     d = np.asarray(g["dcoords"]).reshape(-1, 3)
     cen = np.asarray(g["centroid"]).reshape(-1, 3)
-    return {
-        "scoords": pos[srce],
-        "tcoords": pos[trgt],
+    geom = {
+        "scoords": kpos[ksrce],
+        "tcoords": kpos[ktrgt],
         "dcoords": d,
         "ucoords": d / np.asarray(g["length"])[:, None],
         "length": np.asarray(g["length"]),
@@ -145,6 +269,12 @@ def compute_geometry(eptm, srce, trgt, face, pos, old_len=None):
         "area": np.asarray(g["area"]),
         "perimeter": np.asarray(g["perimeter"]),
     }
+    if boxed:
+        geom["pos"] = pos
+        geom["at_boundary"] = _boundary_flags(
+            eptm, pos, srce, trgt, d, {"face": (face, eptm.Nf)}
+        )
+    return geom
 
 
 def materialize_geometry(eptm, geom, which=("edge", "face"), full=True, geom_cls=None):
@@ -218,6 +348,7 @@ def materialize_geometry(eptm, geom, which=("edge", "face"), full=True, geom_cls
         fd[coords] = geom["centroid"]
         fd["area"] = geom["area"]
         fd["perimeter"] = geom["perimeter"]
+    _write_boundary_flags(eptm, geom, which)
     if has_height and "edge" in which:
         ed["sub_vol"] = eptm.upcast_srce(eptm.vert_df["height"]) * ed["sub_area"]
         if "face" in which:
@@ -230,17 +361,20 @@ def compute_geometry_bulk(eptm, srce, trgt, face, cell, pos, old_len=None):
     (edge s/t/d/u/f/r/c/normals/sub_area/sub_vol/length, face centroid/area/
     perimeter, cell centroid/area/vol), bit-identical (~1e-13). ``cell`` is the
     positional cell index of each edge. ``old_len`` is unused, kept for existing
-    callers (see ``compute_geometry``)."""
+    callers (see ``compute_geometry``). Periodic / walled meshes are handled as
+    in ``compute_geometry``, the edges unwrapped for each cell."""
     import tyssue_kernels as tk
 
-    pos = np.ascontiguousarray(pos, dtype=np.float64)
-    g = tk.update_geometry_bulk(pos, srce, trgt, face, cell, eptm.Nf, eptm.Nc)
+    boxed = has_box(eptm)
+    pos = apply_box(eptm, pos) if boxed else np.ascontiguousarray(pos, dtype=np.float64)
+    kpos, ksrce, ktrgt = _kernel_inputs(eptm, pos, srce, trgt, cell, eptm.Nc)
+    g = tk.update_geometry_bulk(kpos, ksrce, ktrgt, face, cell, eptm.Nf, eptm.Nc)
     d = np.asarray(g["dcoords"]).reshape(-1, 3)
     fcen = np.asarray(g["face_centroid"]).reshape(-1, 3)
     ccen = np.asarray(g["cell_centroid"]).reshape(-1, 3)
-    return {
-        "scoords": pos[srce],
-        "tcoords": pos[trgt],
+    geom = {
+        "scoords": kpos[ksrce],
+        "tcoords": kpos[ktrgt],
         "dcoords": d,
         "ucoords": d / np.asarray(g["length"])[:, None],
         "length": np.asarray(g["length"]),
@@ -257,6 +391,13 @@ def compute_geometry_bulk(eptm, srce, trgt, face, cell, pos, old_len=None):
         "cell_vol": np.asarray(g["cell_vol"]),
         "perimeter": np.asarray(g["perimeter"]),
     }
+    if boxed:
+        geom["pos"] = pos
+        geom["at_boundary"] = _boundary_flags(
+            eptm, pos, srce, trgt, d,
+            {"face": (face, eptm.Nf), "cell": (cell, eptm.Nc)},
+        )
+    return geom
 
 
 def materialize_geometry_bulk(eptm, geom, which=("edge", "face", "cell")):
@@ -286,6 +427,7 @@ def materialize_geometry_bulk(eptm, geom, which=("edge", "face", "cell")):
         cd[coords] = geom["cell_centroid"]
         cd["area"] = geom["cell_area"]
         cd["vol"] = geom["cell_vol"]
+    _write_boundary_flags(eptm, geom, which)
 
 
 def rust_update_geometry(eptm, srce, trgt, face, pos=None, full=True, geom_cls=None):
@@ -305,6 +447,7 @@ def rust_update_geometry(eptm, srce, trgt, face, pos=None, full=True, geom_cls=N
     if pos is None:
         pos = eptm.vert_df[coords].values
     geom = compute_geometry(eptm, srce, trgt, face, pos)
+    _write_boxed_pos(eptm, geom)
     materialize_geometry(eptm, geom, which=("edge", "face"), full=full,
                          geom_cls=geom_cls)
     return geom
@@ -404,4 +547,5 @@ def rust_sheet_gradient(eptm, is_bound, with_vessel=False, topo=None, geom=None)
         radial[:, 0] = vd["ox"].values
         radial[:, 1] = vd["oy"].values
         grad += (ka[:, None] * radial) / norm_factor
-    return grad
+    # walls: wall vertices only slide along their wall (tyssue constrain_gradient)
+    return constrain_walls(eptm, grad)

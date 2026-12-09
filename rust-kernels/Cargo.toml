@@ -14,3 +14,6 @@ tyssue-core = { path = "crates/tyssue-core" }
 [profile.release]
 lto = true
 codegen-units = 1
+# rustc's default release strip of debug info leaves a misaligned LINKEDIT
+# string pool that macOS 27's dyld refuses to load; keep the symbols.
+strip = false
