@@ -2,7 +2,7 @@
 //! Python module. Zero-copy: numpy arrays are read as contiguous slices; the
 //! caller passes C-contiguous float64 / uint32 arrays.
 
-use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
+use numpy::{IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -90,6 +90,51 @@ fn update_geometry<'py>(
     out.set_item("normals", g.normals.into_pyarray_bound(py))?;
     out.set_item("centroid", g.centroid.into_pyarray_bound(py))?;
     Ok(out)
+}
+
+/// Per-edge source/target positions of a periodic mesh, unwrapped for each
+/// group (positional cell, or face for a sheet, of each edge) around its
+/// circular mean. `low`/`period` are (dim,) arrays, `period[k] <= 0` for a non
+/// periodic axis. Returns the (2*n_edge, dim) float64 stack `[s_u; t_u]`, to pass
+/// as `pos` to the geometry kernels with `srce = 0..n_edge`,
+/// `trgt = n_edge..2*n_edge`.
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+fn periodic_edge_images<'py>(
+    py: Python<'py>,
+    pos: PyReadonlyArray2<'py, f64>,
+    srce: PyReadonlyArray1<'py, u32>,
+    trgt: PyReadonlyArray1<'py, u32>,
+    group: PyReadonlyArray1<'py, u32>,
+    n_group: usize,
+    low: PyReadonlyArray1<'py, f64>,
+    period: PyReadonlyArray1<'py, f64>,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let c = |a: &str| PyValueError::new_err(format!("{a} must be C-contiguous"));
+    let dim = pos.shape()[1];
+    if low.len() != dim || period.len() != dim {
+        return Err(PyValueError::new_err("low and period must have one value per axis"));
+    }
+    let ne = srce.len();
+    if trgt.len() != ne || group.len() != ne {
+        return Err(PyValueError::new_err("srce, trgt and group must have the same length"));
+    }
+    let group_s = group.as_slice().map_err(|_| c("group"))?;
+    if group_s.iter().any(|&g| g as usize >= n_group) {
+        return Err(PyValueError::new_err("group index out of range"));
+    }
+    let out = core::periodic_edge_images(
+        pos.as_slice().map_err(|_| c("pos"))?,
+        srce.as_slice().map_err(|_| c("srce"))?,
+        trgt.as_slice().map_err(|_| c("trgt"))?,
+        group_s,
+        n_group,
+        low.as_slice().map_err(|_| c("low"))?,
+        period.as_slice().map_err(|_| c("period"))?,
+        dim,
+    );
+    out.into_pyarray_bound(py)
+        .reshape([2 * ne, dim])
 }
 
 /// Bulk / Monolayer `update_all` core in one pass. Like `update_geometry` but
@@ -293,6 +338,7 @@ fn tyssue_kernels(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(scatter_add, m)?)?;
     m.add_function(wrap_pyfunction!(update_geometry, m)?)?;
     m.add_function(wrap_pyfunction!(update_geometry_bulk, m)?)?;
+    m.add_function(wrap_pyfunction!(periodic_edge_images, m)?)?;
     m.add_function(wrap_pyfunction!(update_geometry_planar, m)?)?;
     m.add_function(wrap_pyfunction!(sheet_gradient, m)?)?;
     m.add_function(wrap_pyfunction!(unit_edge_gradient, m)?)?;

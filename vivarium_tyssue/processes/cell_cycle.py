@@ -20,9 +20,20 @@ Coupling, mesh -> model
 
 Coupling, model -> mesh
     Each step every cell is assigned a cell-cycle phase from its own state by
-    ``phases``: ordered rules ``"NAME: cond & cond & ..."``, each condition a
-    comparison of a state variable with a number, first match wins, otherwise
-    ``default_phase``. Then
+    ``phases``: rules ``"NAME: cond & cond & ..."``, each condition a comparison
+    of a state variable -- or of its current rate of change, ``d_<species>``,
+    from the model's own right-hand side -- with a number. Rules are read one of
+    two ways:
+      * first match (default): checked in order, first match wins, otherwise
+        ``default_phase``. The phase is a function of the current state.
+      * ordered progression (``phase_order`` set, e.g. ``["G1", "S", "G2",
+        "M"]``): each rule is the *entry event* of its phase. A cell stays in
+        its phase until the rule of the next phase in ``phase_order`` matches,
+        then moves on (cyclically). Phases never skip or reverse, so each
+        transition happens once per cycle, and a phase can be entered and left
+        at different levels (hysteresis). Every phase in the order, the default
+        one included, needs a rule.
+    Then
       * cells in a ``growth_phases`` phase grow their target area (and, with
         ``scale_perimeter``, their target perimeter as its square root) at
         ``growth_rate`` -- the ``grow_cells`` behavior;
@@ -101,10 +112,16 @@ class SBMLCellCycle(Process):
         # SBML constant -> coefficient of variation of a per-cell lognormal factor
         # (mean 1). Drawn when a uid is first seen, so daughters get fresh draws.
         "parameter_noise": "map[float]",
-        # Phase rules, checked in order: "NAME: cond & cond", each cond a
-        # comparison of a state variable with a number. No match -> default_phase.
+        # Phase rules "NAME: cond & cond", each cond a comparison of a state
+        # variable, or of its rate of change d_<species>, with a number. Without
+        # phase_order: checked in order, first match wins, no match ->
+        # default_phase. With phase_order: each rule is its phase's entry event.
         "phases": {"_type": "list[string]", "_default": []},
         "default_phase": {"_type": "string", "_default": "G1"},
+        # Non-empty: ordered progression through these phases (cyclic). A cell
+        # leaves its phase only for the next one, when that phase's rule matches.
+        # Must name every phase once; the default phase needs a rule too.
+        "phase_order": {"_type": "list[string]", "_default": []},
         # Phases in which cells grow (grow_cells; empty -> G1 and G2), and the
         # phase whose entry divides a cell (split_cells). The default is applied in
         # initialize: a non-empty list "_default" is concatenated with the
@@ -135,6 +152,12 @@ class SBMLCellCycle(Process):
         # cell's target area scaled to the growth its phase implies;
         # "sbml": every cell starts at the SBML initial values and its own targets.
         "initial_state": {"_type": "string", "_default": "limit_cycle"},
+        # 0: seeded cells get their phase's target size at once. > 0 (sim time):
+        # they grow to it by catch-up growth at rate ln 2 / initial_growth_time
+        # (on top of their phase's own growth), so a cell seeded at twice the
+        # birth size reaches it after initial_growth_time. Avoids a step change of
+        # the targets of a whole uniform sheet at t = 0.
+        "initial_growth_time": {"_type": "float", "_default": 0.0},
         "burn_in": {"_type": "float", "_default": 200.0},
         "sample_window": {"_type": "float", "_default": 100.0},
         "record_prefix": {"_type": "string", "_default": "cc_"},
@@ -163,8 +186,12 @@ class SBMLCellCycle(Process):
             if name not in self.base_params:
                 raise KeyError(f"parameter_noise {name!r} is not a constant of the SBML model")
 
+        phase_order = list(config.get("phase_order") or [])
         self.phase_names, self._phase_rules = self._compile_phases(
-            config.get("phases") or [], config.get("default_phase", "G1"))
+            config.get("phases") or [], config.get("default_phase", "G1"),
+            allow_default_rule=bool(phase_order))
+        self._needs_rhs = any(deriv for _, conds in self._phase_rules
+                              for _, deriv, _, _ in conds)
         division_phase = config.get("division_phase", "M")
         growth_phases = list(config.get("growth_phases") or ["G1", "G2"])
         exit_to = list(config.get("division_exit_to") or [])
@@ -176,6 +203,19 @@ class SBMLCellCycle(Process):
         if division_phase in exit_to:
             raise ValueError("division_exit_to must not contain division_phase")
         self.exit_codes = [self.phase_names.index(n) for n in exit_to]
+        # Ordered progression: code -> code of the next phase (None: first match).
+        self._next = None
+        if phase_order:
+            if sorted(phase_order) != sorted(self.phase_names):
+                raise ValueError(f"phase_order {phase_order} must name every phase "
+                                 f"{self.phase_names} exactly once")
+            ruled = {code for code, _ in self._phase_rules}
+            missing = [n for n in phase_order if self.phase_names.index(n) not in ruled]
+            if missing:
+                raise ValueError(f"phase_order: phases {missing} have no entry rule")
+            codes = [self.phase_names.index(n) for n in phase_order]
+            self._next = np.empty(len(self.phase_names), dtype=np.int64)
+            self._next[codes] = np.roll(codes, -1)
         self.growth_rate = float(config.get("growth_rate", 0.1))
         self.scale_perimeter = bool(config.get("scale_perimeter", True))
         self.birth_area = float(config.get("birth_area", 1.0))
@@ -200,6 +240,9 @@ class SBMLCellCycle(Process):
         self.factors = {name: np.empty(0) for name in self.noise}
         # uid -> target-area factor still to apply to a freshly seeded cell.
         self._initial_size = {}
+        self.initial_growth_time = float(config.get("initial_growth_time") or 0.0)
+        # uid -> log target-size factor still to grow by catch-up growth.
+        self._catch_up = {}
         self._started = False
         self._warned_orphans = False
         self.n_divisions = 0
@@ -217,17 +260,20 @@ class SBMLCellCycle(Process):
         return {"behaviors": "list[node]"}
 
     # ------------------------------------------------------------------ phases
-    def _compile_phases(self, rules, default):
+    def _compile_phases(self, rules, default, allow_default_rule=False):
         """``"NAME: cond & cond"`` rules -> (phase names, [(code, conditions), ...]),
-        each condition a ``(state row, comparison, number)`` triple. Only
-        ``variable <op> number`` conditions joined by ``&`` are accepted."""
-        names, compiled = [default], []
+        each condition a ``(state row, is_rate, comparison, number)`` tuple. Only
+        ``variable <op> number`` conditions joined by ``&`` are accepted; a
+        variable is a state ID, or ``d_<state ID>`` for its rate of change. A rule
+        for ``default`` itself is allowed only with ``allow_default_rule``
+        (ordered progression, where it is the default phase's entry event)."""
+        names, compiled, ruled = [default], [], set()
         for rule in rules:
             name, sep, expr = rule.partition(":")
             name = name.strip()
             if not sep or not name or not expr.strip():
                 raise ValueError(f"phase rule {rule!r} is not 'NAME: condition'")
-            if name in names:
+            if name in ruled or (name == default and not allow_default_rule):
                 raise ValueError(f"phase {name!r} is defined twice")
             conds = []
             for cond in expr.split("&"):
@@ -236,30 +282,86 @@ class SBMLCellCycle(Process):
                     raise ValueError(f"phase {name!r}: condition {cond.strip()!r} is not "
                                      f"'variable <op> number' (<, <=, >, >=, ==, !=)")
                 conds.append(match.groups())
-            unknown = {var for var, _, _ in conds} - set(self.model.state_ids)
-            if unknown:
-                raise KeyError(f"phase {name!r} uses {sorted(unknown)}, which are not "
-                               f"state variables of the SBML model")
-            names.append(name)
-            compiled.append((len(names) - 1, [
-                (self.model.index(var), _COMPARISONS[op], float(value))
-                for var, op, value in conds]))
+            states = set(self.model.state_ids)
+            parsed = []
+            for var, op, value in conds:
+                if var in states:
+                    parsed.append((self.model.index(var), False, _COMPARISONS[op], float(value)))
+                elif var.startswith("d_") and var[2:] in states:
+                    parsed.append((self.model.index(var[2:]), True, _COMPARISONS[op], float(value)))
+                else:
+                    raise KeyError(f"phase {name!r} uses {var!r}, which is not a state "
+                                   f"variable (or d_<state variable>) of the SBML model")
+            if name != default:
+                names.append(name)
+            ruled.add(name)
+            compiled.append((names.index(name), parsed))
         return names, compiled
 
-    def classify(self, Y):
-        """Phase index (into :attr:`phase_names`) of each column of ``Y``."""
+    @staticmethod
+    def _as_columns(Y):
         Y = np.asarray(Y, dtype=float)
-        if Y.ndim == 1:
-            Y = Y[:, None]
+        return Y[:, None] if Y.ndim == 1 else Y
+
+    def _hits(self, Y, P=None):
+        """``{code: mask}``: the cells (columns of ``Y``) each phase rule matches.
+        Rates of change come from the model's right-hand side at parameters ``P``
+        (default: the base parameters)."""
+        D = None
+        if self._needs_rhs:
+            D = self.model.rhs(Y, self.base_params if P is None else P)
+        hits = {}
+        for code, conditions in self._phase_rules:
+            hit = np.ones(Y.shape[1], dtype=bool)
+            for row, is_rate, compare, value in conditions:
+                hit &= compare((D if is_rate else Y)[row], value)
+            hits[code] = hit
+        return hits
+
+    def classify(self, Y, P=None):
+        """Phase index (into :attr:`phase_names`) of each column of ``Y`` by first
+        match. With ``phase_order`` this reads the entry rules as plain rules, a
+        guess from the state alone; :meth:`advance` is the ordered update."""
+        Y = self._as_columns(Y)
         phase = np.zeros(Y.shape[1], dtype=np.int64)
         undecided = np.ones(Y.shape[1], dtype=bool)
-        for code, conditions in self._phase_rules:
-            hit = undecided.copy()
-            for row, compare, value in conditions:
-                hit &= compare(Y[row], value)
+        for code, hit in self._hits(Y, P).items():
+            hit = hit & undecided
             phase[hit] = code
             undecided &= ~hit
         return phase
+
+    def advance(self, previous, Y, P=None):
+        """Phases after one step: with ``phase_order``, each cell moves from
+        ``previous`` to the next phase if that phase's entry rule matches, else
+        stays; without it, plain :meth:`classify`."""
+        Y = self._as_columns(Y)
+        if self._next is None:
+            return self.classify(Y, P)
+        previous = np.asarray(previous, dtype=np.int64)
+        hits = self._hits(Y, P)
+        nxt = self._next[previous]
+        move = np.zeros(len(previous), dtype=bool)
+        for code, hit in hits.items():
+            move |= (nxt == code) & hit
+        return np.where(move, nxt, previous)
+
+    def phase_sequence(self, states, P=None, start=None):
+        """Phases along one trajectory (``states`` shape ``(n_state, n_steps)``):
+        ordered progression from ``start`` (default: the default phase), or first
+        match at every point without ``phase_order``."""
+        states = self._as_columns(states)
+        if self._next is None:
+            return self.classify(states, P)
+        hits = self._hits(states, P)
+        out = np.empty(states.shape[1], dtype=np.int64)
+        cur = 0 if start is None else int(start)
+        for k in range(states.shape[1]):
+            nxt = self._next[cur]
+            if hits[nxt][k]:
+                cur = nxt
+            out[k] = cur
+        return out
 
     # ------------------------------------------------------------- per-cell setup
     def _divides(self, previous, current):
@@ -281,10 +383,11 @@ class SBMLCellCycle(Process):
         return out
 
     def _fresh_states(self, n, faces_rows, factors):
-        """States for ``n`` cells with no inherited state, and the factor by which
-        each cell's target area has grown since its last division."""
+        """States for ``n`` cells with no inherited state, their phases, and the
+        factor by which each cell's target area has grown since its last division."""
         if self.initial_mode == "sbml":
-            return np.tile(self.model.initial_state()[:, None], (1, n)), np.ones(n)
+            Y = np.tile(self.model.initial_state()[:, None], (1, n))
+            return Y, self.classify(Y), np.ones(n)
         # One reference trajectory at the new cells' mean inputs (not one per cell).
         P = self._params(faces_rows, factors) if n else self.base_params
         P_ref = {k: (float(np.mean(v)) if np.ndim(v) else v) for k, v in P.items()}
@@ -292,8 +395,10 @@ class SBMLCellCycle(Process):
                                  self.config["burn_in"], self.max_step)[:, 0]
         t, states = self.model.trajectory(y, P_ref, self.config["sample_window"], self.max_step)
         # Model time spent in growth phases since the last division, at every point
-        # of the trajectory (NaN before the first division).
-        phase = self.classify(states.T)
+        # of the trajectory (NaN before the first division). With phase_order the
+        # progression starts in the default phase wherever the trajectory starts,
+        # so phases before the first division may be off; they are dropped.
+        phase = self.phase_sequence(states.T, P_ref)
         h = t[1] - t[0]
         grown = np.full(len(t), np.nan)
         g = np.nan
@@ -313,7 +418,7 @@ class SBMLCellCycle(Process):
         rng = np.random.default_rng(np.random.randint(2**31 - 1))
         picks = valid[rng.integers(0, len(valid), size=n)]
         size = np.exp(self.growth_rate * grown[picks] / self.time_scale)
-        return states[picks].T.copy(), size
+        return states[picks].T.copy(), phase[picks], size
 
     def _inherited_states(self, rows):
         """State columns copied onto daughters from their mothers, or None where the
@@ -350,7 +455,8 @@ class SBMLCellCycle(Process):
             fresh = np.ones(n_new, dtype=bool)
             Y_new = np.empty((self.model.n_state, n_new))
             div_new = np.full(n_new, time)
-            phase_new = None
+            # Phase of each new cell; -1: work it out from its state.
+            phase_new = np.full(n_new, -1, dtype=np.int64)
             if self._started:
                 inherited, ok = self._inherited_states(rows)
                 if inherited is not None:
@@ -358,6 +464,12 @@ class SBMLCellCycle(Process):
                     fresh = ~ok
                     if self.division_column in rows.columns:
                         div_new[ok] = rows[self.division_column].to_numpy(dtype=float)[ok]
+                    # Ordered phases can't be read off the state: take the copied
+                    # phase column too where there is one.
+                    if self._next is not None and self.phase_column in rows.columns:
+                        col = rows[self.phase_column].to_numpy(dtype=float)
+                        good = ok & np.isfinite(col) & (col >= 0) & (col < len(self.phase_names))
+                        phase_new[good] = col[good].astype(np.int64)
                 # A daughter of split_cells takes its mother's live state instead.
                 if "mother_uid" in rows.columns:
                     mpos = pd.Index(self.uids).get_indexer(
@@ -365,7 +477,7 @@ class SBMLCellCycle(Process):
                     born = mpos >= 0
                     Y_new[:, born] = self.Y[:, mpos[born]]
                     div_new[born] = self.last_division[mpos[born]]
-                    phase_new = np.where(born, self.phase[np.maximum(mpos, 0)], -1)
+                    phase_new = np.where(born, self.phase[np.maximum(mpos, 0)], phase_new)
                     fresh &= ~born
                 if fresh.any() and not self._warned_orphans:
                     warnings.warn(
@@ -377,18 +489,20 @@ class SBMLCellCycle(Process):
                     self._warned_orphans = True
             if fresh.any():
                 sub = {k: v[fresh] for k, v in new_factors.items()}
-                Y_new[:, fresh], size = self._fresh_states(int(fresh.sum()), rows.loc[fresh], sub)
+                Y_new[:, fresh], phase_new[fresh], size = self._fresh_states(
+                    int(fresh.sum()), rows.loc[fresh], sub)
                 uid_new = uids[new][fresh]
                 self._initial_size.update(zip(uid_new.tolist(), size.tolist()))
             Y[:, new] = Y_new
             last_division[new] = div_new
             # A new cell starts in the phase its state is in (a split_cells daughter
-            # in its mother's), so a daughter born in the division phase is not
-            # divided again on its first step.
-            classified = self.classify(Y_new)
-            if phase_new is not None:
-                classified = np.where(phase_new >= 0, phase_new, classified)
-            phase[new] = classified
+            # in its mother's, a seeded cell in its trajectory's), so a daughter
+            # born in the division phase is not divided again on its first step.
+            unknown = phase_new < 0
+            if unknown.any():
+                P_new = self._params(rows.loc[unknown], {k: v[unknown] for k, v in new_factors.items()})
+                phase_new[unknown] = self.classify(Y_new[:, unknown], P_new)
+            phase[new] = phase_new
 
         self.uids, self.Y, self.phase, self.last_division, self.factors = (
             uids, Y, phase, last_division, factors,
@@ -431,6 +545,24 @@ class SBMLCellCycle(Process):
             updates["prefered_perimeter"] = {"dataframe": "face",
                                              "update": dict(zip(uid, perim.tolist()))}
 
+    def _catch_up_growth(self, interval, divided):
+        """``grow_cells`` for seeded cells still short of their phase's target size
+        (``initial_growth_time`` > 0), or None. Cells that divide or vanish drop out."""
+        self._catch_up.update({u: np.log(f) for u, f in self._initial_size.items() if f > 1.0})
+        self._initial_size = {}
+        if not self._catch_up:
+            return None
+        rate = np.log(2.0) / self.initial_growth_time
+        step = np.log1p(rate * interval)
+        alive = set(self.uids[~divided].tolist())
+        uids = [u for u in self._catch_up if u in alive]
+        self._catch_up = {u: self._catch_up[u] - step for u in uids
+                          if self._catch_up[u] - step > 0}
+        if not uids:
+            return None
+        return {"func": "grow_cells", "cell_uids": uids, "growth_rate": rate,
+                "dt": interval, "scale_perimeter": self.scale_perimeter}
+
     # ------------------------------------------------------------------- update
     def update(self, inputs, interval):
         faces = inputs["datasets"]["face_df"]
@@ -446,7 +578,7 @@ class SBMLCellCycle(Process):
         P = self._params(faces, self.factors)
         self.Y = self.model.integrate(self.Y, P, interval * self.time_scale, self.max_step)
 
-        phase = self.classify(self.Y)
+        phase = self.advance(self.phase, self.Y, P)
         entered = self._divides(self.phase, phase)
         if self.min_division_interval > 0:
             # Founding cells carry the start time as last_division; they never divided.
@@ -478,6 +610,10 @@ class SBMLCellCycle(Process):
                 "dt": interval,
                 "scale_perimeter": self.scale_perimeter,
             })
+        if self.initial_growth_time > 0:
+            catch_up = self._catch_up_growth(interval, divide)
+            if catch_up is not None:
+                behaviors.append(catch_up)
         if divide.any():
             behaviors.append({
                 "func": "split_cells",

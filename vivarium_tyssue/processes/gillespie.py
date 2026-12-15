@@ -40,7 +40,10 @@ class Gillespie(Process):
         "division_crit": "float",
         "apoptosis_crit": "float",
         "regulations": "map[map[map[string]]]",
-        "regulation_loc": "map[string]"
+        "regulation_loc": "map[string]",
+        # extra keyword arguments per regulator's value function, e.g.
+        # {"butyrate": {"lumen": 0.5}} for a dysbiotic luminal concentration
+        "regulation_args": {"_type": "map[map[float]]", "_default": {}},
     }
 
     def initialize(self, config):
@@ -56,6 +59,7 @@ class Gillespie(Process):
         self.apoptosis_crit = config["apoptosis_crit"]
         self.regulations = config["regulations"]
         self.regulation_loc = config["regulation_loc"]
+        self.regulation_args = config.get("regulation_args") or {}
         # Total max rate per cell type — fixed for the run, so compute once here
         # instead of rebuilding the dict on every f_rates_max call (per step).
         self._rate_per_type = {
@@ -110,6 +114,7 @@ class Gillespie(Process):
                 kwargs = {"uid_pos": uid_pos}
                 if regulator in self.regulation_loc.keys():
                     kwargs["axis"] = self.regulation_loc[regulator]
+                kwargs.update(self.regulation_args.get(regulator, {}))
                 key = jump + "_" + regulator
                 if key in michaelis and key in transition:
                     K_j = michaelis[key]

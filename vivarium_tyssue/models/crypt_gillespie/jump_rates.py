@@ -139,6 +139,50 @@ regulations_map = {
     "density": cell_to_density,
 }
 
+##############################
+# Butyrate (Darrigade et al. 2022, J. Math. Biol. 84:7, Table 1 / Table 11).
+# A prescribed linear steady-state gradient opposite to Wnt: ~1 mM in the stem
+# niche (z=0) rising to the luminal 5 mM at the crypt top (Sect. 4.4). For a
+# dysbiotic lumen (Sect. 6.1, c_b,lum = 0.5 mM) the whole profile scales with the
+# luminal value, keeping the healthy 1:5 base-to-top ratio; set it per run with the
+# Gillespie config's regulation_args={"butyrate": {"lumen": c}}. K/k are
+# concentrations (mM), so unlike Wnt they need no 44/200 length rescale. These
+# K/k entries are inert until a jump lists "butyrate" in its regulations — opt in
+# with butyrate_regulations / butyrate_rates_max (baseline crypt is unchanged).
+BUTYRATE_TOP = 5.0  # mM, healthy c_b,lum
+BUTYRATE_BOTTOM = 1.0  # mM, healthy niche value
+CRYPT_HEIGHT = 44.0  # model z-extent of the 200 µm crypt
+
+K['sc']['sc_butyrate'] = 2.
+k['sc']['sc_butyrate'] = 5.
+K['pc']['ent_butyrate'] = 1.5
+k['pc']['ent_butyrate'] = 5.
+K['pc']['gc_butyrate'] = 1.5
+k['pc']['gc_butyrate'] = 5.
+
+# butyrate inhibits stem-cell division and promotes progenitor differentiation
+butyrate_regulations = {
+    "sc": {"sc": "negative"},
+    "pc": {"ent": "positive", "gc": "positive"},
+}
+# Table 11 raises q_pc,ent 0.15 -> 0.25 to offset butyrate's positive regulation
+# (sc->sc 0.15 above is already the Table 11 value)
+butyrate_rates_max = {"pc": {"ent": 0.25, "gc": 0.25 * 0.33}}
+
+
+def butyrate_profile(z, lumen=BUTYRATE_TOP):
+    """Butyrate (mM) at height z for luminal concentration ``lumen``."""
+    base = lumen * BUTYRATE_BOTTOM / BUTYRATE_TOP
+    return base + (lumen - base) * np.asarray(z) / CRYPT_HEIGHT
+
+
+def cell_to_butyrate(face_df, cell_uid, uid_pos=None, axis="z", lumen=BUTYRATE_TOP):
+    return float(butyrate_profile(cell_to_wnt(face_df, cell_uid, uid_pos, axis), lumen))
+
+
+regulations_map["butyrate"] = cell_to_butyrate
+regulation_loc["butyrate"] = "z"
+
 #maps the jump parameters dicts to their labels
 JUMP_MAP = {
     "rates_max": rates_max,

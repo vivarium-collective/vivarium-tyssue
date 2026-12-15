@@ -716,3 +716,246 @@ def test_backend_equivalence_includes_height_columns():
         vb = getattr(pr.eptm, df)[col].to_numpy(float)
         assert np.allclose(va, vb, atol=1e-9, rtol=0.0, equal_nan=True), (
             f"backends diverged on {df}.{col}: max|Δ|={np.nanmax(np.abs(va - vb)):.3e}")
+
+
+# ---------------------------------------------------------------------------
+# Periodic boundaries and walls (tyssue settings["boundaries"] / ["walls"]).
+# The rust geometry must unwrap the edges for each cell (face for a sheet),
+# wrap / snap the vertices, and the rust gradients must keep wall vertices on
+# their wall — all exactly as tyssue's update_all / compute_gradient do.
+# ---------------------------------------------------------------------------
+def _periodic_tyssue():
+    """Skip unless tyssue has periodic boundaries with walls."""
+    pytest.importorskip("tyssue.geometry.periodic", reason="tyssue without walls")
+    import sys
+
+    sys.path.insert(0, str(ROOT))
+
+
+def _positional_topology(eptm, cell=False):
+    vmap = {v: i for i, v in enumerate(eptm.vert_df.index)}
+    fmap = {v: i for i, v in enumerate(eptm.face_df.index)}
+    ed = eptm.edge_df
+    as_u32 = lambda s: np.ascontiguousarray(s.values, dtype=np.uint32)  # noqa: E731
+    srce, trgt = as_u32(ed["srce"].map(vmap)), as_u32(ed["trgt"].map(vmap))
+    face = as_u32(ed["face"].map(fmap))
+    if not cell:
+        return srce, trgt, face
+    cmap = {v: i for i, v in enumerate(eptm.cell_df.index)}
+    return srce, trgt, face, as_u32(ed["cell"].map(cmap))
+
+
+def _scramble(eptm, rng, sigma=0.05):
+    """Noise, push many elements across the box, move wall vertices off their wall."""
+    for u in eptm.coords:
+        eptm.vert_df[u] += rng.normal(0, sigma, eptm.Nv)
+    for u, (lo, hi) in (eptm.settings.get("boundaries") or {}).items():
+        eptm.vert_df[u] += 0.37 * (hi - lo)
+    for u in eptm.settings.get("walls") or {}:
+        on_wall = eptm.vert_df[f"wall_{u}"].to_numpy() != 0
+        eptm.vert_df.loc[on_wall, u] += 0.01
+
+
+def _periodic_case(kind):
+    from tyssue import Epithelium, Monolayer, Sheet, config
+    from tyssue.generation import from_periodic_voronoi
+    from vivarium_tyssue.maps import GEOMETRY_MAP
+
+    rng = np.random.default_rng(0)
+    if kind.startswith("sheet"):
+        eptm = Sheet.planar_sheet_3d("s", 8, 8, 1, 1, periodic=kind.split("-")[1])
+        eptm.update_specs(config.geometry.flat_sheet(), reset=False)
+        geom = GEOMETRY_MAP["SheetGeometry"]
+    elif kind == "monolayer-x":
+        sheet = Sheet.planar_sheet_3d("s", 8, 8, 1, 1, periodic="x")
+        eptm = Monolayer.from_flat_sheet("m", sheet, config.geometry.bulk_spec())
+        geom = GEOMETRY_MAP["MonolayerGeometry"]
+    else:  # bulk, periodic in x and y, walls in z
+        points = rng.uniform(0, 4, (40, 3))
+        datasets, specs = from_periodic_voronoi(
+            points, {"x": [0, 4], "y": [0, 4], "z": [0, 4]}, periodic="xy"
+        )
+        eptm = Epithelium("b", datasets, specs)
+        geom = GEOMETRY_MAP["RNRGeometry"]
+    geom.update_all(eptm)
+    _scramble(eptm, rng, 0.01 if kind == "bulk-xy" else 0.05)
+    return eptm, geom
+
+
+PERIODIC_CASES = ["sheet-x", "sheet-y", "sheet-xy", "monolayer-x", "bulk-xy"]
+
+
+@pytest.mark.parametrize("kind", PERIODIC_CASES)
+def test_periodic_rust_geometry_matches_update_all(kind):
+    """The rust geometry update of a periodic / walled mesh == tyssue's
+    update_all: wrapped and snapped vertices, every unwrapped edge column, face
+    and cell centroids, areas, volumes and the at_<u>_boundary flags."""
+    pytest.importorskip("tyssue_kernels", reason="Rust kernels not built")
+    _periodic_tyssue()
+    from vivarium_tyssue.processes.utils import (
+        rust_bulk_geometry_update,
+        rust_geometry_update,
+    )
+
+    eptm, geom = _periodic_case(kind)
+    ref, got = eptm.copy(deep_copy=True), eptm.copy(deep_copy=True)
+    geom.update_all(ref)
+    bulk = "cell" in eptm.datasets
+    if bulk:
+        rust_bulk_geometry_update(got, *_positional_topology(got, cell=True))
+    else:
+        rust_geometry_update(got, geom, *_positional_topology(got), full=True)
+
+    c = list(eptm.coords)
+    flags = [f"at_{u}_boundary" for u in eptm.settings.get("boundaries", {})]
+    prefixes = "stdufrc" if bulk else "stdufr"
+    columns = {
+        "vert": c,
+        "edge": [p + x for p in prefixes for x in c]
+        + list(eptm.ncoords) + ["length", "sub_area", "sub_vol"] + flags,
+        "face": c + ["area", "perimeter"] + flags,
+    }
+    if bulk:
+        columns["cell"] = c + ["area", "vol"] + flags
+    assert flags and all(ref.edge_df[f].any() for f in flags), "nothing crosses the box"
+    for frame, cols in columns.items():
+        for col in cols:
+            if col not in ref.datasets[frame].columns:
+                continue
+            a = ref.datasets[frame][col].to_numpy(dtype=float)
+            b = got.datasets[frame][col].to_numpy(dtype=float)
+            assert np.allclose(a, b, atol=1e-12, rtol=0.0), (
+                f"{kind} {frame}.{col}: max|Δ|={np.max(np.abs(a - b)):.3e}"
+            )
+
+
+@pytest.mark.parametrize("periodic", ["x", "xy"])
+def test_periodic_rust_gradients_match_compute_gradient(periodic):
+    """Fused and compositional rust gradients == compute_gradient on a periodic
+    sheet, and the wall-normal gradient of wall vertices is zero."""
+    pytest.importorskip("tyssue_kernels", reason="Rust kernels not built")
+    _periodic_tyssue()
+    from tyssue.dynamics import effectors, model_factory
+    from vivarium_tyssue.processes.kernels import rust_model_gradient
+    from vivarium_tyssue.processes.utils import rust_sheet_gradient
+
+    eptm, geom = _periodic_case(f"sheet-{periodic}")
+    effs = [effectors.LineTension, effectors.FaceAreaElasticity, effectors.PerimeterElasticity]
+    model = model_factory(effs)
+    eptm.update_specs(model.specs, reset=True)
+    eptm.edge_df["line_tension"] = np.random.default_rng(1).uniform(0.5, 1.5, eptm.Ne)
+    eptm.face_df["prefered_area"] = 0.8
+    geom.update_all(eptm)
+
+    ref = np.asarray(model.compute_gradient(eptm), dtype=np.float64)
+    for name, got in (
+        ("fused", rust_sheet_gradient(eptm, False)),
+        ("compositional", rust_model_gradient(eptm, effs, "model_factory")),
+    ):
+        assert np.allclose(got, ref, atol=1e-12, rtol=0.0), (
+            f"{name}: max|Δ|={np.max(np.abs(got - ref)):.3e}"
+        )
+        for u in eptm.settings.get("walls") or {}:
+            on_wall = eptm.vert_df[f"wall_{u}"].to_numpy() != 0
+            assert on_wall.any()
+            assert np.all(got[on_wall, eptm.coords.index(u)] == 0.0)
+
+
+def _periodic_solver(tmp_path, backend, substeps=1, effectors=None):
+    import tyssue
+    from tyssue.io.hdf5 import save_datasets
+    from vivarium_tyssue.core import build_core
+    from vivarium_tyssue.processes.eulersolver import EulerSolver
+
+    path = tmp_path / "periodic_strip.hf5"
+    sheet = tyssue.Sheet.planar_sheet_3d("s", 8, 8, 1, 1, periodic="x", noise=0.2)
+    if not path.exists():
+        save_datasets(str(path), sheet)
+    box = {k: sheet.settings[k] for k in ("boundaries", "walls")}
+    cfg = {
+        "name": "periodic strip",
+        "eptm": str(path),
+        "tissue_type": "Sheet",
+        "geom": "SheetGeometry",
+        "effectors": effectors
+        or ["LineTension", "FaceAreaElasticity", "PerimeterElasticity"],
+        "ref_effector": "FaceAreaElasticity",
+        "factory": "model_factory",
+        "parameters": {
+            "face_df": {"area_elasticity": 1.0, "prefered_area": 0.6,
+                        "perimeter_elasticity": 0.1, "prefered_perimeter": 3.4,
+                        "contractility": 0.05},
+            "edge_df": {"line_tension": 0.12},
+            "vert_df": {"viscosity": 1.0},
+        },
+        "settings": {**box, "geometry": "flat"},
+        "backend": backend,
+        "substeps": substeps,
+        "record_history": False,
+    }
+    return EulerSolver(cfg, core=build_core())
+
+
+def _advance(proc, steps, dt):
+    import contextlib, io
+
+    with contextlib.redirect_stdout(io.StringIO()):
+        for i in range(steps):
+            proc.update({"behaviors": [], "global_time": i * dt}, dt)
+    return proc.eptm
+
+
+def test_periodic_backend_equivalence(tmp_path):
+    """End-to-end on an x-periodic strip with walls in y: the fused, native
+    sub-step and compositional rust paths trace the python trajectory, keep the
+    vertices wrapped in the box and the wall vertices on their walls."""
+    pytest.importorskip("tyssue_kernels", reason="Rust kernels not built")
+    pytest.importorskip("tables", reason="HDF5 mesh loading needs pytables")
+    _periodic_tyssue()
+    contractile = ["LineTension", "FaceAreaElasticity", "FaceContractility"]
+
+    start = _periodic_solver(tmp_path, "python").eptm.vert_df[["x", "y", "z"]].to_numpy()
+    py = _advance(_periodic_solver(tmp_path, "python"), 20, 0.05)
+    fused = _periodic_solver(tmp_path, "rust")
+    native = _periodic_solver(tmp_path, "rust", substeps=20)
+    compositional = _periodic_solver(tmp_path, "rust", effectors=contractile)
+    assert fused._rust_gradient and fused._rust_geometry
+    assert native._native_substeps and compositional._rust_model
+    py_contractile = _advance(_periodic_solver(tmp_path, "python", effectors=contractile), 20, 0.05)
+
+    c = ["x", "y", "z"]
+    assert np.abs(py.vert_df[c].to_numpy() - start).max() > 0.05, "the tissue did not move"
+    for name, got, ref in (
+        ("fused", _advance(fused, 20, 0.05), py),
+        ("native substeps", _advance(native, 1, 1.0), py),
+        ("compositional", _advance(compositional, 20, 0.05), py_contractile),
+    ):
+        for frame, cols in (("vert_df", c), ("face_df", ["area"]), ("edge_df", ["length"])):
+            a = getattr(ref, frame)[cols].to_numpy()
+            b = getattr(got, frame)[cols].to_numpy()
+            assert np.allclose(a, b, atol=1e-10, rtol=0.0), (
+                f"{name} {frame} diverged: max|Δ|={np.max(np.abs(a - b)):.3e}"
+            )
+        lo, hi = got.settings["boundaries"]["x"]
+        assert ((got.vert_df["x"] >= lo) & (got.vert_df["x"] < hi)).all(), name
+        ylo, yhi = got.settings["walls"]["y"]
+        flag = got.vert_df["wall_y"].to_numpy()
+        assert np.all(got.vert_df["y"].to_numpy()[flag < 0] == ylo), name
+        assert np.all(got.vert_df["y"].to_numpy()[flag > 0] == yhi), name
+
+
+def test_rust_geometry_skips_geometries_it_does_not_reproduce():
+    """The bulk kernel computes RNRGeometry's length-weighted face centroid and no
+    lumen volume: BulkGeometry (vertex-mean centroid) and ClosedMonolayerGeometry
+    (lumen_vol) must stay on the python geometry."""
+    import sys
+
+    sys.path.insert(0, str(ROOT))
+    from vivarium_tyssue.processes.utils import geometry_supported, rust_kernels_available
+
+    if not rust_kernels_available():
+        pytest.skip("Rust kernels not built")
+    assert geometry_supported("MonolayerGeometry", 3)
+    assert geometry_supported("RNRGeometry", 3)
+    assert not geometry_supported("BulkGeometry", 3)
+    assert not geometry_supported("ClosedMonolayerGeometry", 3)

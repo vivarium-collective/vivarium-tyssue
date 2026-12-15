@@ -49,6 +49,81 @@ pub fn scatter_add(values: &[f64], index: &[u32], n_vert: usize, dim: usize) -> 
     out
 }
 
+/// Per-edge source and target positions of a periodic mesh, unwrapped
+/// consistently for each group (cell, or face for a sheet) — tyssue's
+/// `geometry.periodic.update_periodic_dcoords`.
+///
+/// Along each periodic axis `k` (`period[k] > 0`, box `[low[k], low[k] +
+/// period[k])`), the group reference is the circular mean of its edges' source
+/// positions, wrapped into the box, and
+///   `s_u = ref + mic(s - ref)`, `t_u = ref + mic(t - ref)`,
+/// with `mic(x) = x - L * round_half_even(x / L)` (numpy's `np.round`). Along
+/// the other axes `ref = s`, so `s_u = s` and `t_u = s + (t - s)`, exactly as
+/// tyssue computes them. A group must lie within half a period of its center.
+///
+/// Returns the `(2 * n_edge, dim)` row-major stack `[s_u; t_u]`: passed as the
+/// vertex positions of the geometry kernels, with `srce = 0..n_edge` and
+/// `trgt = n_edge..2 * n_edge`, they compute the unwrapped geometry unchanged
+/// (they only ever read `pos[srce[e]]` and `pos[trgt[e]]`).
+#[allow(clippy::too_many_arguments)]
+pub fn periodic_edge_images(
+    pos: &[f64],
+    srce: &[u32],
+    trgt: &[u32],
+    group: &[u32],
+    n_group: usize,
+    low: &[f64],
+    period: &[f64],
+    dim: usize,
+) -> Vec<f64> {
+    let ne = srce.len();
+    let two_pi = 2.0 * std::f64::consts::PI;
+    let mut out = vec![0.0f64; 2 * ne * dim];
+    let (s_out, t_out) = out.split_at_mut(ne * dim);
+    // non periodic axes: ref = s
+    for e in 0..ne {
+        let s = srce[e] as usize * dim;
+        let t = trgt[e] as usize * dim;
+        let eo = e * dim;
+        for d in 0..dim {
+            let sv = pos[s + d];
+            s_out[eo + d] = sv;
+            t_out[eo + d] = sv + (pos[t + d] - sv);
+        }
+    }
+    let mut cos_sum = vec![0.0f64; n_group];
+    let mut sin_sum = vec![0.0f64; n_group];
+    let mut reference = vec![0.0f64; n_group];
+    for k in 0..dim {
+        let length = period[k];
+        if length <= 0.0 {
+            continue;
+        }
+        let lo = low[k];
+        cos_sum.iter_mut().for_each(|v| *v = 0.0);
+        sin_sum.iter_mut().for_each(|v| *v = 0.0);
+        for e in 0..ne {
+            let angle = two_pi * (pos[srce[e] as usize * dim + k] - lo) / length;
+            let g = group[e] as usize;
+            cos_sum[g] += angle.cos();
+            sin_sum[g] += angle.sin();
+        }
+        for g in 0..n_group {
+            let mean = sin_sum[g].atan2(cos_sum[g]).rem_euclid(two_pi);
+            reference[g] = lo + length * mean / two_pi;
+        }
+        let mic = |x: f64| x - length * (x / length).round_ties_even();
+        for e in 0..ne {
+            let r = reference[group[e] as usize];
+            let sv = pos[srce[e] as usize * dim + k];
+            let tv = pos[trgt[e] as usize * dim + k];
+            s_out[e * dim + k] = r + mic(sv - r);
+            t_out[e * dim + k] = r + mic(tv - r);
+        }
+    }
+    out
+}
+
 /// Full per-step geometry update for a 3D sheet — the stateless core of
 /// tyssue's `SheetGeometry.update_all`, in one pass over the edges.
 ///
@@ -614,6 +689,38 @@ mod tests {
         let values = [1.0, 2.0, 10.0, 20.0];
         let out = scatter_add(&values, &[1, 1], 3, 2);
         assert_eq!(out, vec![0.0, 0.0, 11.0, 22.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn periodic_images_unwrap_a_face_across_the_box() {
+        // a unit right triangle straddling x = 0 in a box [0, 10) periodic in x
+        let pos = [9.5, 0.0, 0.0, 0.5, 0.0, 0.0, 9.5, 1.0, 0.0];
+        let (srce, trgt) = ([0u32, 1, 2], [1u32, 2, 0]);
+        let img = periodic_edge_images(
+            &pos, &srce, &trgt, &[0, 0, 0], 1, &[0.0; 3], &[10.0, 0.0, 0.0], 3,
+        );
+        let es: Vec<u32> = (0..3).collect();
+        let et: Vec<u32> = (3..6).collect();
+        let g = update_geometry(&img, &es, &et, &[0, 0, 0], 1, 3);
+        assert!((g.area[0] - 0.5).abs() < 1e-12, "area={}", g.area[0]);
+        assert!((g.length[0] - 1.0).abs() < 1e-12, "length={}", g.length[0]);
+        // every edge source is the target of the previous edge, in one image
+        for e in 0..3 {
+            let prev = (e + 2) % 3;
+            for d in 0..3 {
+                assert!((img[e * 3 + d] - img[9 + prev * 3 + d]).abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn periodic_images_are_identity_without_periodic_axes() {
+        let pos = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let img = periodic_edge_images(
+            &pos, &[0, 1, 2], &[1, 2, 0], &[0, 0, 0], 1, &[0.0; 3], &[0.0; 3], 3,
+        );
+        assert_eq!(&img[..9], &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        assert_eq!(&img[9..], &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
     }
 
     #[test]

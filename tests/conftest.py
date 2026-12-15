@@ -17,8 +17,8 @@ except Exception:  # noqa: BLE001
 # Modules that reach the backend only indirectly (they import vivarium_tyssue, which
 # imports tyssue) — a source scan cannot see those, so they stay listed by hand.
 _BACKEND_TEST_MODULES = [
-    "test_composites.py", "test_rust_kernels_equiv.py", "test_sbml_cell_cycle.py",
-    "tests.py",
+    "test_butyrate_regulation.py", "test_composites.py", "test_rust_kernels_equiv.py",
+    "test_sbml_cell_cycle.py", "tests.py",
 ]
 
 
