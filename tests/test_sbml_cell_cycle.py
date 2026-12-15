@@ -232,33 +232,220 @@ def test_one_split_per_cycle_on_entering_m():
         assert record[k][0][0] == "M" and record[k - 1][0][0] != "M"
 
 
-# The demo's literature-calibrated rules: mitosis ends when cyclin B is destroyed,
-# and the cell divides then (M -> G1).
-EXIT_PHASES = [
+# First-match rules with division at mitotic exit (M -> G1), as the demo used
+# before it switched to event-based phases: a cell can drop back out of M.
+LEGACY_EXIT_PHASES = [
     "M: cyclin_B_Cdk1 < 0.69 & cyclin_B_Cdk1 > 0.1 & cyclin_A_Cdk2 < 0.5 & Cdc20_active > 1.4",
     "G2: cyclin_A_Cdk2 < 1.47 & cyclin_B_Cdk1 > 0.69",
     "S: cyclin_B_Cdk1 > 0.93",
 ]
 
+# The demo's event-based phases (Gérard & Goldbeter 2009): each rule is the entry
+# event of its phase, and cells move G1 -> S -> G2 -> M -> G1 only.
+#   S:  cyclin E/Cdk2 peaks while E2F is on (G1/S)
+#   G2: cyclin A/Cdk2 has switched E2F off
+#   M:  cyclin B/Cdk1 peaks, above half its full-cycle peak (G2/M)
+#   G1: cyclin B/Cdk1 falls to half its peak, the end of the cycle: the cell divides
+EVENT_PHASES = [
+    "G1: cyclin_B_Cdk1 < 1.5",
+    "S: transcription_factor_E2F_active > 1.5 & d_cyclin_E_Cdk2 < 0",
+    "G2: transcription_factor_E2F_active < 1.5",
+    "M: d_cyclin_B_Cdk1 < 0 & cyclin_B_Cdk1 > 1.5",
+]
+ORDER = ["G1", "S", "G2", "M"]
+
+
+def _event_process(**overrides):
+    config = dict(phases=EVENT_PHASES, phase_order=ORDER, division_exit_to=["G1"],
+                  growth_phases=["G1", "S", "G2"])
+    config.update(overrides)
+    return _process(**config)
+
+
+def _cycle(model, gf=1.0, burn_in=300.0, duration=120.0):
+    """A single cell's limit-cycle trajectory at ``gf``: (times, states (n_state, n), P)."""
+    P = model.params({"GF": gf})
+    y = model.integrate(model.initial_state()[:, None], P, burn_in)[:, 0]
+    t, states = model.trajectory(y, P, duration)
+    return t, states.T, P
+
+
+def _phase_lengths(t, phase, names):
+    """Mean length (model time) of each complete phase visit."""
+    edges = np.flatnonzero(np.diff(phase)) + 1
+    out = {n: [] for n in names}
+    for a, b in zip(edges[:-1], edges[1:]):
+        out[names[phase[a]]].append(t[b] - t[a])
+    return {n: float(np.mean(v)) for n, v in out.items()}
+
+
+def _steps_follow_order(seq, n):
+    """Every change in ``seq`` goes to the next phase code (cyclic order 0..n-1)."""
+    seq = np.asarray(seq)
+    a, b = seq[:-1], seq[1:]
+    changed = a != b
+    return bool(np.all(b[changed] == (a[changed] + 1) % n))
+
 
 def test_one_split_per_cycle_on_leaving_m():
-    proc = _process(phases=EXIT_PHASES, division_exit_to=["G1"],
-                    growth_phases=["G1", "S", "G2"])
+    proc = _event_process()
+    assert proc.phase_names == ORDER
     record = []
+    # 30 sim time units at time_scale 2.36 ~ 70.8 model units ~ 3 periods.
     splits = _run(proc, _faces(1), 600, record=record)
     assert [uid for _, uid in splits] == [0, 0, 0]
     for k, _ in splits:
         assert record[k][0][0] == "G1" and record[k - 1][0][0] == "M"
-    # Interphase grows, M holds; the phase shares match 11/8/4/1 h of 24 h.
     phases = np.array([r[0][0] for r in record])
+    assert _steps_follow_order([ORDER.index(p) for p in phases], 4)
+    # Interphase grows, M holds.
     grown = np.array([0 in r[1] for r in record])
     assert set(phases[grown]) == {"G1", "S", "G2"} and not grown[phases == "M"].any()
-    share = {p: np.mean(phases == p) for p in ("G1", "S", "G2", "M")}
-    assert share == pytest.approx({"G1": 11 / 24, "S": 8 / 24, "G2": 4 / 24, "M": 1 / 24}, abs=0.02)
+
+
+def test_rate_terms_read_the_models_right_hand_side():
+    proc = _process(phases=["S: d_cyclin_E_Cdk2 < 0", "M: cyclin_B_Cdk1 > 100"],
+                    growth_phases=["G1"])
+    Y = np.zeros((6, 2))
+    Y[0] = 0.185
+    Y[1] = [3.0, 0.0]          # E2F on: cyclin E is made ...
+    Y[2] = [0.5, 1.0]
+    Y[3] = [0.0, 2.0]          # ... cyclin A degrades it
+    D = proc.model.rhs(Y, proc.base_params)[proc.model.index("cyclin_E_Cdk2")]
+    assert D[0] > 0 > D[1]
+    assert [proc.phase_names[c] for c in proc.classify(Y)] == ["G1", "S"]
+    with pytest.raises(KeyError, match="d_cyclin_Z"):
+        _process(phases=["S: d_cyclin_Z < 0", "M: cyclin_B_Cdk1 > 1"], growth_phases=["G1"])
+
+
+def test_phase_order_is_validated():
+    with pytest.raises(ValueError, match="exactly once"):
+        _event_process(phase_order=["G1", "S", "M"])
+    with pytest.raises(ValueError, match="no entry rule"):
+        _event_process(phases=EVENT_PHASES[1:])
+    # A rule for the default phase only makes sense as an entry event.
+    with pytest.raises(ValueError, match="defined twice"):
+        _process(phases=EVENT_PHASES, division_exit_to=["G1"])
+
+
+def test_event_phases_sit_on_the_model_events(model):
+    proc = _event_process()
+    t, Y, P = _cycle(model)
+    phase = proc.phase_sequence(Y, P)
+    assert _steps_follow_order(phase, 4)
+    me, mb = Y[model.index("cyclin_E_Cdk2")], Y[model.index("cyclin_B_Cdk1")]
+    enter = {n: np.flatnonzero((phase[1:] == ORDER.index(n)) & (phase[:-1] != phase[1:])) + 1
+             for n in ORDER}
+    assert len(enter["S"]) >= 4
+    peaks = lambda x: np.flatnonzero((x[1:-1] > x[:-2]) & (x[1:-1] >= x[2:])) + 1
+    for name, x in (("S", me), ("M", mb)):          # G1/S: cyclin E peak; G2/M: cyclin B peak
+        for k in enter[name]:
+            assert np.min(np.abs(peaks(x) - k)) <= 1
+    for k in enter["G1"][1:]:                        # end of cycle: cyclin B at half its peak
+        assert mb[k] < 1.5 <= mb[k - 1]
+    # The lengths that follow (model output, not targets): 11.3 / 4.0 / 3.9 / 4.4 h.
+    lengths = _phase_lengths(t, phase, ORDER)
+    assert lengths == pytest.approx({"G1": 11.3, "S": 4.0, "G2": 3.9, "M": 4.4}, abs=0.2)
+
+
+def test_lower_growth_factor_lengthens_g1_not_g2_or_m(model):
+    proc = _event_process()
+    lengths = {}
+    for gf in (1.0, 0.3):
+        t, Y, P = _cycle(model, gf)
+        lengths[gf] = _phase_lengths(t, proc.phase_sequence(Y, P), ORDER)
+    assert lengths[0.3]["G1"] > lengths[1.0]["G1"] + 0.5
+    for name in ("G2", "M"):
+        assert lengths[0.3][name] == pytest.approx(lengths[1.0][name], abs=0.3)
+
+
+def test_no_mitosis_on_the_subthreshold_cycle():
+    # Below GF ~0.072 the model still oscillates, but cyclin B peaks at ~0.6, far
+    # below a mitotic peak (>= 2.7): E2F never switches on, so no cycle starts.
+    # Just below the threshold the damped full-size cycles take ~500 model hours
+    # to die out, so burn in past them.
+    np.random.seed(0)
+    proc = _event_process(initial_state="limit_cycle", parameters={"GF": 0.07},
+                          burn_in=600.0)
+    record = []
+    splits = _run(proc, _faces(5), 600, record=record)
+    assert splits == []
+    assert {p for r in record for p in r[0]} == {"G1"}
+
+
+def test_noisy_cells_progress_in_order():
+    np.random.seed(1)
+    proc = _event_process(initial_state="limit_cycle", time_scale=1.18,
+                          parameter_noise={"vsa": 0.1, "vse": 0.1, "Vde": 0.1})
+    faces = _faces(40)
+    history = []
+    for k in range(400):                               # ~2 cycles
+        proc.update({"datasets": {"face_df": faces}, "global_time": 0.1 * k}, 0.1)
+        history.append(proc.phase.copy())
+    history = np.array(history)
+    assert all(_steps_follow_order(history[:, c], 4) for c in range(40))
+    assert proc.n_divisions >= 40
+
+
+def test_seeded_cells_start_in_their_trajectorys_phase():
+    np.random.seed(3)
+    interphase = (11.3 + 4.0 + 3.9) / 1.18             # sim time, at time_scale 1.18
+    proc = _event_process(initial_state="limit_cycle", time_scale=1.18,
+                          growth_rate=np.log(2.0) / interphase)
+    faces = _faces(300).assign(prefered_area=1.0, prefered_perimeter=3.5)
+    out = proc.update({"datasets": {"face_df": faces}, "global_time": 0.0}, 0.002)
+    upd = [b for b in out["behaviors"] if b["func"] == "apply_gradient"][0]["parameter_updates"]
+    area = pd.Series(upd["prefered_area"]["update"]).reindex(faces["unique_id"]).fillna(1.0)
+    phase = np.array([proc.phase_names[c] for c in proc.phase])
+    # Uniform along the cycle: shares follow the phase lengths (48/17/16/19%).
+    share = {p: np.mean(phase == p) for p in ORDER}
+    assert share == pytest.approx({"G1": 0.48, "S": 0.17, "G2": 0.16, "M": 0.19}, abs=0.07)
+    # M cells have grown through all of interphase; G1 cells only part of it.
+    assert area[phase == "M"].to_numpy() == pytest.approx(2.0, abs=0.05)
+    assert area[phase == "G1"].between(0.99, 2 ** (11.3 / 19.2) + 0.05).all()
+
+
+def test_initial_growth_time_spreads_seeded_sizes_over_time():
+    """With initial_growth_time, seeded cells reach their phase's target size by
+    catch-up growth (rate ln 2 / initial_growth_time) instead of in one step."""
+    kw = dict(initial_state="limit_cycle", time_scale=1.18,
+              growth_rate=np.log(2.0) / ((11.3 + 4.0 + 3.9) / 1.18))
+    at_once = _event_process(**kw)
+    ramped = _event_process(initial_growth_time=1.0, **kw)
+    faces = _faces(50).assign(prefered_area=1.0, prefered_perimeter=3.5)
+    np.random.seed(5)                 # seeding draws on the first update
+    out = at_once.update({"datasets": {"face_df": faces}, "global_time": 0.0}, 0.01)
+    upd = [b for b in out["behaviors"] if b["func"] == "apply_gradient"][0]["parameter_updates"]
+    target = pd.Series(upd["prefered_area"]["update"])
+    # Same seeding stream, so the same phases and target sizes.
+    np.random.seed(5)
+    out = ramped.update({"datasets": {"face_df": faces}, "global_time": 0.0}, 0.01)
+    assert np.array_equal(ramped.phase, at_once.phase)
+    upd = [b for b in out["behaviors"] if b["func"] == "apply_gradient"][0]["parameter_updates"]
+    assert "prefered_area" not in upd
+    catch_up = [b for b in out["behaviors"]
+                if b["func"] == "grow_cells" and b["growth_rate"] == pytest.approx(np.log(2.0))]
+    assert len(catch_up) == 1 and set(catch_up[0]["cell_uids"]) == set(target.index)
+    # Each cell catches up for ln(f) / ln 2 time units, then stops; a cell that
+    # divides meanwhile (a split resets its target) stops there.
+    grown, divided = pd.Series(0, index=target.index), set()
+    for k in range(1, 120):
+        out = ramped.update({"datasets": {"face_df": faces}, "global_time": 0.01 * k}, 0.01)
+        for b in out["behaviors"]:
+            if b["func"] == "grow_cells" and b["growth_rate"] == pytest.approx(np.log(2.0)):
+                grown[b["cell_uids"]] += 1
+            if b["func"] == "split_cells":
+                divided |= set(b["cell_uids"])
+    expected = np.log(target) / np.log(2.0) / 0.01 - 1       # steps after the first
+    kept = ~target.index.isin(divided)
+    assert kept.sum() > 30
+    assert np.abs(grown[kept] - expected[kept]).max() <= 1.5
+    assert (grown[~kept] <= expected[~kept] + 1.5).all()
+    assert not ramped._catch_up
 
 
 def test_leaving_m_for_an_earlier_phase_is_not_a_division():
-    proc = _process(phases=EXIT_PHASES, division_exit_to=["G1"])
+    proc = _process(phases=LEGACY_EXIT_PHASES, division_exit_to=["G1"])
     faces = _faces(2)
     _run(proc, faces, 1, dt=1e-4)
     proc.phase[:] = proc.phase_names.index("M")
@@ -273,7 +460,7 @@ def test_leaving_m_for_an_earlier_phase_is_not_a_division():
 
 def test_division_exit_to_must_not_name_the_division_phase():
     with pytest.raises(ValueError, match="division_exit_to"):
-        _process(phases=EXIT_PHASES, division_exit_to=["G1", "M"])
+        _process(phases=LEGACY_EXIT_PHASES, division_exit_to=["G1", "M"])
 
 
 def test_cells_grow_in_g1_and_g2_only():
